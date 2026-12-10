@@ -17,10 +17,13 @@ jobs:
 
       - name: Install ncurses (Ubuntu)
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y libncursesw5-dev
+        run: sudo apt-get update && sudo apt-get install -y libncursesw5-dev
 
       - name: Build
         run: make
 
       - name: Verify binary exists
         run: test -f meowdo && echo "build OK"
+
+      - name: Run tests
+        run: make test

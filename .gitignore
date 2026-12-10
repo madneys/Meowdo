@@ -1,9 +1,8 @@
-# for nix flake
-result
-
 # Build outputs
 meowdo
+tests/test_core
 *.o
+src/*.o
 
 # Editor files
 *.swp
