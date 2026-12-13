@@ -8,7 +8,6 @@
 #include <string.h>
 
 static const AppState *g_sort_app = NULL;
-static char g_search_low[MAX_LINE * 2] = "";
 
 int planner_next_id(AppState *app) {
     if (app->next_id < 1 || app->next_id >= 1000000000) app->next_id = 1;
@@ -208,20 +207,14 @@ static bool dated_origin_exists(const AppState *app, int rule_id, Date origin) {
     return false;
 }
 
-static bool dated_uncompleted_rule_exists_up_to(const AppState *app, int rule_id, Date d) {
-    for (int i = 0; i < app->dated_count; i++) {
-        const DatedTask *t = &app->dated[i];
-        if (t->rule_id == rule_id && !t->done && !t->skipped &&
-            date_cmp(t->scheduled_date, d) <= 0) {
-            return true;
-        }
-    }
-    return false;
+static void copy_rule_text(char dst[MAX_LINE], const RecurrenceRule *r) {
+    size_t len = strnlen(r->text, MAX_LINE - 1);
+    memcpy(dst, r->text, len);
+    dst[len] = '\0';
 }
 
 int planner_materialize_dated_rule(AppState *app, int rule_idx, Date d) {
     if (rule_idx < 0 || rule_idx >= app->rule_count) return -1;
-    if (app->dated_count >= MAX_DATED) return -1;
 
     const RecurrenceRule *r = &app->rules[rule_idx];
     for (int i = 0; i < app->dated_count; i++) {
@@ -230,8 +223,9 @@ int planner_materialize_dated_rule(AppState *app, int rule_idx, Date d) {
         }
     }
 
+    if (app->dated_count >= MAX_DATED) return -1;
     DatedTask *t = &app->dated[app->dated_count];
-    memset(t, 0, sizeof(*t));
+    memset(t, 0, offsetof(DatedTask, text));
     t->id             = planner_next_id(app);
     t->rule_id        = r->id;
     t->scheduled_date = d;
@@ -247,8 +241,7 @@ int planner_materialize_dated_rule(AppState *app, int rule_idx, Date d) {
     } else {
         strcpy(t->tag, "none");
     }
-    memcpy(t->text, r->text, sizeof(t->text));
-    t->text[sizeof(t->text) - 1] = '\0';
+    copy_rule_text(t->text, r);
     t->created_at     = time(NULL);
     t->done_at        = 0;
     return app->dated_count++;
@@ -277,7 +270,6 @@ static bool monthly_uncompleted_rule_exists(const AppState *app, int rule_id, in
 
 int planner_materialize_monthly_rule(AppState *app, int rule_idx, int year, int month) {
     if (rule_idx < 0 || rule_idx >= app->rule_count) return -1;
-    if (app->monthly_count >= MAX_MONTHLY) return -1;
 
     const RecurrenceRule *r = &app->rules[rule_idx];
     for (int i = 0; i < app->monthly_count; i++) {
@@ -288,8 +280,9 @@ int planner_materialize_monthly_rule(AppState *app, int rule_idx, int year, int 
         }
     }
 
+    if (app->monthly_count >= MAX_MONTHLY) return -1;
     MonthlyTask *m = &app->monthly[app->monthly_count];
-    memset(m, 0, sizeof(*m));
+    memset(m, 0, offsetof(MonthlyTask, text));
     m->id           = planner_next_id(app);
     m->rule_id      = r->id;
     m->year         = year;
@@ -307,8 +300,7 @@ int planner_materialize_monthly_rule(AppState *app, int rule_idx, int year, int 
     } else {
         strcpy(m->tag, "none");
     }
-    memcpy(m->text, r->text, sizeof(m->text));
-    m->text[sizeof(m->text) - 1] = '\0';
+    copy_rule_text(m->text, r);
     m->created_at   = time(NULL);
     m->done_at      = 0;
     return app->monthly_count++;
@@ -328,7 +320,8 @@ static bool purge_stale_tombstones(AppState *app, Date today) {
                 continue;
             }
         }
-        app->dated[wd++] = *t;
+        if (wd != i) app->dated[wd] = *t;
+        wd++;
     }
     app->dated_count = wd;
 
@@ -343,7 +336,8 @@ static bool purge_stale_tombstones(AppState *app, Date today) {
                 continue;
             }
         }
-        app->monthly[wm++] = *m;
+        if (wm != i) app->monthly[wm] = *m;
+        wm++;
     }
     app->monthly_count = wm;
 
@@ -374,11 +368,12 @@ void planner_refresh_rule_instances(AppState *app, int rule_id, Date today) {
                     t->is_note = r->is_note;
                     t->pinned  = r->pinned;
                     memcpy(t->tag,  r->tag,  sizeof(t->tag));
-                    memcpy(t->text, r->text, sizeof(t->text));
+                    copy_rule_text(t->text, r);
                 }
             }
         }
-        app->dated[wd++] = *t;
+        if (wd != i) app->dated[wd] = *t;
+        wd++;
     }
     app->dated_count = wd;
 
@@ -396,11 +391,12 @@ void planner_refresh_rule_instances(AppState *app, int rule_id, Date today) {
                     m->is_note = r->is_note;
                     m->pinned  = r->pinned;
                     memcpy(m->tag,  r->tag,  sizeof(m->tag));
-                    memcpy(m->text, r->text, sizeof(m->text));
+                    copy_rule_text(m->text, r);
                 }
             }
         }
-        app->monthly[wm++] = *m;
+        if (wm != i) app->monthly[wm] = *m;
+        wm++;
     }
     app->monthly_count = wm;
 
@@ -412,33 +408,72 @@ void planner_refresh_rule_instances(AppState *app, int rule_id, Date today) {
     }
 }
 
+#define CATCH_UP_DAYS 366
+#define RULE_PREVIEW_HORIZON_DAYS 90
+_Static_assert(RULE_PREVIEW_HORIZON_DAYS <= CATCH_UP_DAYS, "origin bitmap must cover previews");
+
+/* One bit per origin date relative to the start of the current time window. */
+typedef struct {
+    uint32_t days[CATCH_UP_DAYS / 32 + 1];
+} RuleOrigins;
+
+static void record_origin(RuleOrigins *origins, int offset) {
+    if (offset >= 0 && offset <= CATCH_UP_DAYS) {
+        origins->days[offset / 32] |= 1U << (offset % 32);
+    }
+}
+
+static bool has_origin(const RuleOrigins *origins, int offset) {
+    return (origins->days[offset / 32] & (1U << (offset % 32))) != 0;
+}
+
 void planner_sync_to_date(AppState *app, Date today) {
-    bool dirty = purge_stale_tombstones(app, today);
+    bool dirty = false;
 
     Date start = app->last_sync_date;
     if (!date_is_valid(start) || date_cmp(start, today) > 0) {
         start = today;
         dirty = true;
-    } else if (date_days_between(start, today) > 366) {
-        start = date_add_days(today, -366);
+    } else if (date_days_between(start, today) > CATCH_UP_DAYS) {
+        start = date_add_days(today, -CATCH_UP_DAYS);
         dirty = true;
     }
 
-    /* 1. Generate missed recurring tasks on past days [start .. today-1] (skip notes) */
-    for (Date d = start; date_cmp(d, today) < 0; d = date_add_days(d, 1)) {
+    /* Record skips before reclaiming their slots. An unfinished task blocks
+     * later occurrences only from its scheduled date, even if pinned early. */
+    RuleOrigins origins[MAX_RULES] = {0};
+    int pending_from[MAX_RULES];
+    for (int ri = 0; ri < app->rule_count; ri++) pending_from[ri] = CATCH_UP_DAYS + 1;
+    for (int i = 0; i < app->dated_count; i++) {
+        const DatedTask *t = &app->dated[i];
+        int ri = planner_find_rule_by_id(app, t->rule_id);
+        if (ri < 0) continue;
+        record_origin(&origins[ri], date_days_between(start, t->origin_date));
+        if (!t->done && !t->skipped) {
+            int due = date_days_between(start, t->scheduled_date);
+            if (due < pending_from[ri]) pending_from[ri] = due;
+        }
+    }
+    if (purge_stale_tombstones(app, today)) dirty = true;
+
+    /* Generate in date order, including today. Only today's notes are due. */
+    int elapsed = date_days_between(start, today);
+    for (int offset = 0; offset <= elapsed && app->dated_count < MAX_DATED; offset++) {
+        Date d = date_add_days(start, offset);
         for (int ri = 0; ri < app->rule_count; ri++) {
             const RecurrenceRule *r = &app->rules[ri];
-            if (r->is_note) continue;
+            if (r->is_note && offset < elapsed) continue;
+            if (!r->is_note && offset >= pending_from[ri]) continue;
+            if (has_origin(&origins[ri], offset)) continue;
             if (!planner_rule_matches_date(r, d)) continue;
-            if (dated_origin_exists(app, r->id, d)) continue;
-            if (dated_uncompleted_rule_exists_up_to(app, r->id, d)) continue;
             if (planner_materialize_dated_rule(app, ri, d) >= 0) {
+                pending_from[ri] = offset;
                 dirty = true;
             }
         }
     }
 
-    /* 2. Carry over all unfinished past dated TASKS (not notes) to `today` */
+    /* Carry over unfinished tasks while keeping their original dates. */
     for (int i = 0; i < app->dated_count; i++) {
         DatedTask *t = &app->dated[i];
         if (!t->is_note && !t->done && !t->skipped &&
@@ -449,18 +484,7 @@ void planner_sync_to_date(AppState *app, Date today) {
         }
     }
 
-    /* 3. Generate today's recurring tasks & notes */
-    for (int ri = 0; ri < app->rule_count; ri++) {
-        const RecurrenceRule *r = &app->rules[ri];
-        if (!planner_rule_matches_date(r, today)) continue;
-        if (dated_origin_exists(app, r->id, today)) continue;
-        if (!r->is_note && dated_uncompleted_rule_exists_up_to(app, r->id, today)) continue;
-        if (planner_materialize_dated_rule(app, ri, today) >= 0) {
-            dirty = true;
-        }
-    }
-
-    /* 4. Carry over unfinished past monthly TASKS (not notes) to current month */
+    /* Carry over unfinished monthly tasks to the current month. */
     for (int i = 0; i < app->monthly_count; i++) {
         MonthlyTask *m = &app->monthly[i];
         if (!m->is_note && !m->done && !m->skipped &&
@@ -472,7 +496,7 @@ void planner_sync_to_date(AppState *app, Date today) {
         }
     }
 
-    /* 5. Materialize current month's recurring monthly goals & notes */
+    /* Materialize current month's recurring monthly goals and notes. */
     for (int ri = 0; ri < app->rule_count; ri++) {
         const RecurrenceRule *r = &app->rules[ri];
         if (!planner_rule_matches_month(r, today.year, today.month)) continue;
@@ -661,21 +685,35 @@ bool planner_vis_is_note(const AppState *app, const VisItem *vi) {
     }
 }
 
-static bool item_matches_filters(const AppState *app, const VisItem *vi) {
+typedef struct {
+    AppState *app;
+    char search_low[MAX_LINE * 2];
+    int8_t rule_matches[MAX_RULES]; /* 0 untested, 1 match, -1 no match */
+} ViewBuilder;
+
+static bool item_matches_filters(ViewBuilder *builder, const VisItem *vi) {
+    const AppState *app = builder->app;
     if (app->filter_tag[0]) {
         const char *tag = planner_vis_tag(app, vi);
         if (strcmp(tag, app->filter_tag) != 0) return false;
     }
-    if (g_search_low[0]) {
-        char hlow[MAX_LINE * 2];
-        utf8_lowercase(planner_vis_text(app, vi), hlow, sizeof(hlow));
-        if (!strstr(hlow, g_search_low)) return false;
+    if (!builder->search_low[0]) return true;
+
+    /* All virtual occurrences of a rule share text. Stored rows can differ. */
+    bool preview = vi->kind == VIS_VIRTUAL_DATED || vi->kind == VIS_VIRTUAL_MONTHLY;
+    if (preview && builder->rule_matches[vi->index]) {
+        return builder->rule_matches[vi->index] > 0;
     }
-    return true;
+    char hlow[MAX_LINE * 2];
+    utf8_lowercase(planner_vis_text(app, vi), hlow, sizeof(hlow));
+    bool match = strstr(hlow, builder->search_low) != NULL;
+    if (preview) builder->rule_matches[vi->index] = match ? 1 : -1;
+    return match;
 }
 
-static void push_vis_item(AppState *app, VisKind kind, int index,
+static void push_vis_item(ViewBuilder *builder, VisKind kind, int index,
                           Date d, bool is_month_extra) {
+    AppState *app = builder->app;
     if (app->vis_count >= MAX_VIS) return;
     VisItem cand = { kind, index, d, is_month_extra };
     bool is_note = planner_vis_is_note(app, &cand);
@@ -712,7 +750,7 @@ static void push_vis_item(AppState *app, VisKind kind, int index,
         }
     }
 
-    if (!item_matches_filters(app, &cand)) return;
+    if (!item_matches_filters(builder, &cand)) return;
 
     /* Respect per-tab note visibility ('z' fold) */
     if (is_note && !app->show_notes[app->view]) {
@@ -760,47 +798,29 @@ static int vis_item_cmp(const void *a, const void *b) {
     return A->index - B->index;
 }
 
-static void collect_date_items(AppState *app, Date d, Date today) {
+static void collect_daily(ViewBuilder *builder, Date today) {
+    AppState *app = builder->app;
     for (int i = 0; i < app->dated_count; i++) {
         const DatedTask *t = &app->dated[i];
-        if (t->skipped || !date_eq(t->scheduled_date, d)) continue;
-        push_vis_item(app, VIS_DATED, i, d, false);
+        if (t->skipped || !date_eq(t->scheduled_date, today)) continue;
+        push_vis_item(builder, VIS_DATED, i, today, false);
     }
 
-    if (date_cmp(d, today) > 0) {
-        for (int ri = 0; ri < app->rule_count; ri++) {
-            const RecurrenceRule *r = &app->rules[ri];
-            if (!planner_rule_matches_date(r, d)) continue;
-            if (dated_origin_exists(app, r->id, d)) continue;
-            push_vis_item(app, VIS_VIRTUAL_DATED, ri, d, false);
-        }
-    }
-}
-
-static void collect_month_goals_for_daily(AppState *app, int year, int month, Date today) {
-    Date md = date_make(year, month, 1);
+    Date md = date_make(today.year, today.month, 1);
     for (int i = 0; i < app->monthly_count; i++) {
         const MonthlyTask *m = &app->monthly[i];
-        if (m->skipped || m->year != year || m->month != month) continue;
-        push_vis_item(app, VIS_MONTHLY, i, md, !m->is_note);
-    }
-
-    if (month_cmp(year, month, today.year, today.month) > 0) {
-        for (int ri = 0; ri < app->rule_count; ri++) {
-            const RecurrenceRule *r = &app->rules[ri];
-            if (!planner_rule_matches_month(r, year, month)) continue;
-            if (monthly_origin_exists(app, r->id, year, month)) continue;
-            push_vis_item(app, VIS_VIRTUAL_MONTHLY, ri, md, !r->is_note);
-        }
+        if (m->skipped || m->year != today.year || m->month != today.month) continue;
+        push_vis_item(builder, VIS_MONTHLY, i, md, !m->is_note);
     }
 }
 
-static void collect_all_monthly_agenda(AppState *app, Date today) {
+static void collect_all_monthly_agenda(ViewBuilder *builder, Date today) {
+    AppState *app = builder->app;
     for (int i = 0; i < app->monthly_count; i++) {
         const MonthlyTask *m = &app->monthly[i];
         if (m->skipped) continue;
         if (month_cmp(m->year, m->month, today.year, today.month) < 0) continue;
-        push_vis_item(app, VIS_MONTHLY, i, date_make(m->year, m->month, 1), false);
+        push_vis_item(builder, VIS_MONTHLY, i, date_make(m->year, m->month, 1), false);
     }
 
     bool has_mrule = false;
@@ -815,13 +835,11 @@ static void collect_all_monthly_agenda(AppState *app, Date today) {
             const RecurrenceRule *r = &app->rules[ri];
             if (!planner_rule_matches_month(r, md.year, md.month)) continue;
             if (monthly_origin_exists(app, r->id, md.year, md.month)) continue;
-            push_vis_item(app, VIS_VIRTUAL_MONTHLY, ri,
+            push_vis_item(builder, VIS_VIRTUAL_MONTHLY, ri,
                           date_make(md.year, md.month, 1), false);
         }
     }
 }
-
-#define RULE_PREVIEW_HORIZON_DAYS 90
 
 static int rule_preview_horizon_days(RuleType type) {
     switch (type) {
@@ -835,66 +853,19 @@ static int rule_preview_horizon_days(RuleType type) {
     }
 }
 
-#define RULE_DATE_HASH_CAP (MAX_DATED * 2)
-
-typedef struct {
-    uint64_t key;
-    bool     used;
-} RuleDateSlot;
-
-static uint64_t rule_date_key(int rule_id, Date d) {
-    return ((uint64_t)(uint32_t)rule_id << 32) |
-           ((uint64_t)(d.year & 0xFFFF) << 16) |
-           ((uint64_t)(d.month & 0xFF) << 8) |
-           (uint64_t)(d.day & 0xFF);
-}
-
-static unsigned rule_date_hash(uint64_t key) {
-    key ^= key >> 33;
-    key *= 0xff51afd7ed558ccdULL;
-    key ^= key >> 33;
-    key *= 0xc4ceb9fe1a85ec53ULL;
-    key ^= key >> 33;
-    return (unsigned)key;
-}
-
-static void rule_date_insert(RuleDateSlot *slots, int rule_id, Date d) {
-    uint64_t key = rule_date_key(rule_id, d);
-    unsigned mask = RULE_DATE_HASH_CAP - 1;
-    unsigned h = rule_date_hash(key) & mask;
-
-    while (slots[h].used) {
-        if (slots[h].key == key) return;
-        h = (h + 1) & mask;
-    }
-    slots[h].key  = key;
-    slots[h].used = true;
-}
-
-static bool rule_date_contains(const RuleDateSlot *slots, int rule_id, Date d) {
-    uint64_t key = rule_date_key(rule_id, d);
-    unsigned mask = RULE_DATE_HASH_CAP - 1;
-    unsigned h = rule_date_hash(key) & mask;
-
-    while (slots[h].used) {
-        if (slots[h].key == key) return true;
-        h = (h + 1) & mask;
-    }
-    return false;
-}
-
-static void collect_days_agenda(AppState *app, Date today) {
-    RuleDateSlot fut_slots[RULE_DATE_HASH_CAP];
-    memset(fut_slots, 0, sizeof(fut_slots));
+static void collect_days_agenda(ViewBuilder *builder, Date today) {
+    AppState *app = builder->app;
+    RuleOrigins origins[MAX_RULES] = {0};
 
     for (int i = 0; i < app->dated_count; i++) {
         const DatedTask *t = &app->dated[i];
         if (t->rule_id > 0 && date_cmp(t->origin_date, today) > 0) {
-            rule_date_insert(fut_slots, t->rule_id, t->origin_date);
+            int ri = planner_find_rule_by_id(app, t->rule_id);
+            if (ri >= 0) record_origin(&origins[ri], date_days_between(today, t->origin_date));
         }
         if (t->skipped) continue;
         if (date_cmp(t->scheduled_date, today) < 0) continue;
-        push_vis_item(app, VIS_DATED, i, t->scheduled_date, false);
+        push_vis_item(builder, VIS_DATED, i, t->scheduled_date, false);
     }
 
     int max_horizon = 0;
@@ -913,8 +884,8 @@ static void collect_days_agenda(AppState *app, Date today) {
             if (offset > rule_preview_horizon_days(r->type)) continue;
             if (!planner_rule_matches_date(r, d)) continue;
 
-            if (rule_date_contains(fut_slots, r->id, d)) continue;
-            push_vis_item(app, VIS_VIRTUAL_DATED, ri, d, false);
+            if (has_origin(&origins[ri], offset)) continue;
+            push_vis_item(builder, VIS_VIRTUAL_DATED, ri, d, false);
         }
     }
 }
@@ -963,36 +934,34 @@ void planner_rebuild_vis(AppState *app) {
     app->stat_overdue      = 0;
     app->stat_total        = 0;
 
-    if (app->search[0]) {
-        utf8_lowercase(app->search, g_search_low, sizeof(g_search_low));
-    } else {
-        g_search_low[0] = '\0';
-    }
+    ViewBuilder builder;
+    builder.app = app;
+    utf8_lowercase(app->search, builder.search_low, sizeof(builder.search_low));
+    memset(builder.rule_matches, 0, sizeof(builder.rule_matches));
 
     switch (app->view) {
     case VIEW_DAILY:
         app->active_date = today;
-        collect_date_items(app, today, today);
-        collect_month_goals_for_daily(app, today.year, today.month, today);
+        collect_daily(&builder, today);
         break;
 
     case VIEW_DAYS:
-        collect_days_agenda(app, today);
+        collect_days_agenda(&builder, today);
         break;
 
     case VIEW_MONTHLY:
-        collect_all_monthly_agenda(app, today);
+        collect_all_monthly_agenda(&builder, today);
         break;
 
     case VIEW_GENERAL:
         for (int i = 0; i < app->todo_count; i++) {
-            push_vis_item(app, VIS_GENERAL, i, today, false);
+            push_vis_item(&builder, VIS_GENERAL, i, today, false);
         }
         break;
 
     case VIEW_RULES:
         for (int i = 0; i < app->rule_count; i++) {
-            push_vis_item(app, VIS_RULE, i, today, false);
+            push_vis_item(&builder, VIS_RULE, i, today, false);
         }
         break;
 

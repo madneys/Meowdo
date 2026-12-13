@@ -153,7 +153,7 @@ static int line_col_to_byte(const TextBuf *tb, const TextLine *ln,
 
 bool textbuf_insert_bytes(TextBuf *tb, const char *bytes, int nbytes, int field_w) {
     if (!tb || !tb->buf || !bytes || nbytes <= 0) return false;
-    if (tb->len + nbytes >= tb->maxlen) return false;
+    if (nbytes >= tb->maxlen - tb->len) return false;
 
     memmove(tb->buf + tb->cursor + nbytes,
             tb->buf + tb->cursor,
@@ -208,7 +208,7 @@ bool textbuf_insert_paste(TextBuf *tb, const char *raw, int raw_len,
                 i++;
                 continue;
             }
-            if (out_len + (int)rc > cap) {
+            if (rc > (size_t)(cap - out_len)) {
                 /* Stop cleanly at UTF-8 codepoint boundary */
                 break;
             }

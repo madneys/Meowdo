@@ -23,11 +23,11 @@ UI_SRCS   = src/editor.c \
 
 SRCS = $(CORE_SRCS) $(UI_SRCS)
 
-.PHONY: all debug test clean
+.PHONY: all debug test test-ui test-sanitize clean
 
 all: meowdo
 
-meowdo: $(SRCS)
+meowdo: $(SRCS) $(wildcard src/*.h)
 	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LIBS)
 
 debug: CFLAGS += -g
@@ -37,5 +37,15 @@ test: tests/test_core.c $(CORE_SRCS)
 	$(CC) $(CFLAGS) -g -o tests/test_core tests/test_core.c $(CORE_SRCS)
 	./tests/test_core
 
+test-ui: tests/test_ui.c $(filter-out src/main.c,$(SRCS))
+	$(CC) $(CFLAGS) -g -o tests/test_ui $^ $(LIBS)
+	LINES=24 COLUMNS=100 ./tests/test_ui </dev/null >/dev/null
+
+# Keep the test executables out of ASan's reserved shadow memory on Linux.
+test-sanitize: CFLAGS += -O1 -fno-pie -no-pie -fno-omit-frame-pointer \
+                         -fsanitize=address,undefined -fno-sanitize-recover=all
+test-sanitize: export ASAN_OPTIONS = detect_leaks=1
+test-sanitize: test test-ui
+
 clean:
-	rm -f meowdo tests/test_core *.o src/*.o
+	rm -f meowdo tests/test_core tests/test_ui *.o src/*.o

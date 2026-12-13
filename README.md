@@ -62,6 +62,11 @@ Run the automated test suite:
 make test
 ```
 
+Run `make test-ui` for headless ncurses checks. On Linux with GCC or Clang and
+the sanitizer runtimes installed, `make test-sanitize` runs both suites with
+address, leak and undefined behavior checks. The UI tests use the `dumb` and
+`xterm-256color` terminfo entries. Both suites use temporary planner data.
+
 ## Key Bindings
 
 | Key | Action |

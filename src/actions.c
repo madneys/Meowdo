@@ -18,23 +18,23 @@ static void sync_active_date_from_sel(AppState *app) {
     }
 }
 
-static VisItem materialize_if_virtual(AppState *app, VisItem vi) {
-    if (vi.kind == VIS_VIRTUAL_DATED) {
-        int idx = planner_materialize_dated_rule(app, vi.index, vi.date);
-        if (idx >= 0) {
-            vi.kind = VIS_DATED;
-            vi.index = idx;
-            storage_save_state(app);
-        }
-    } else if (vi.kind == VIS_VIRTUAL_MONTHLY) {
-        int idx = planner_materialize_monthly_rule(app, vi.index, vi.date.year, vi.date.month);
-        if (idx >= 0) {
-            vi.kind = VIS_MONTHLY;
-            vi.index = idx;
-            storage_save_state(app);
-        }
+static bool materialize_if_virtual(AppState *app, VisItem *vi) {
+    int idx;
+    if (vi->kind == VIS_VIRTUAL_DATED) {
+        idx = planner_materialize_dated_rule(app, vi->index, vi->date);
+    } else if (vi->kind == VIS_VIRTUAL_MONTHLY) {
+        idx = planner_materialize_monthly_rule(app, vi->index, vi->date.year, vi->date.month);
+    } else {
+        return true;
     }
-    return vi;
+    if (idx < 0) {
+        planner_set_msg(app, "storage full!");
+        return false;
+    }
+    vi->kind = vi->kind == VIS_VIRTUAL_DATED ? VIS_DATED : VIS_MONTHLY;
+    vi->index = idx;
+    storage_save_state(app);
+    return true;
 }
 
 static bool is_recurring_sched_mode(TaskSchedMode mode) {
@@ -157,18 +157,45 @@ void action_toggle_expand_notes(AppState *app) {
                          : "notes collapsed to 1 line~");
 }
 
+/* Check before deleting the original. A converted preview needs a skip
+ * marker, while removing a rule frees its pending instances. */
+static bool form_fits(const AppState *app, TaskSchedMode mode, const VisItem *original) {
+    if (mode == SCHED_SIMPLE_TODO) return app->todo_count < MAX_TODOS;
+    if (is_recurring_sched_mode(mode)) return app->rule_count < MAX_RULES;
+
+    int rule_id = original && original->kind == VIS_RULE ? app->rules[original->index].id : 0;
+    if (mode == SCHED_ONCE_DATE) {
+        int extra = original && original->kind == VIS_VIRTUAL_DATED;
+        if (app->dated_count + extra < MAX_DATED) return true;
+        if (rule_id > 0) {
+            for (int i = 0; i < app->dated_count; i++) {
+                if (app->dated[i].rule_id == rule_id && !app->dated[i].done) return true;
+            }
+        }
+    } else if (mode == SCHED_ONCE_MONTH) {
+        int extra = original && original->kind == VIS_VIRTUAL_MONTHLY;
+        if (app->monthly_count + extra < MAX_MONTHLY) return true;
+        if (rule_id > 0) {
+            for (int i = 0; i < app->monthly_count; i++) {
+                if (app->monthly[i].rule_id == rule_id && !app->monthly[i].done) return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool actions_insert_form(AppState *app, const TaskForm *form,
                          const char *tag, bool pinned) {
     (void)tag;
+    if (!form_fits(app, form->mode, NULL)) return false;
     char final_tag_buf[MAX_TAG];
     form_effective_tag(form, final_tag_buf, sizeof(final_tag_buf));
     const char *final_tag = final_tag_buf;
     apply_form_tag_color(app, form, final_tag);
 
     if (form->mode == SCHED_SIMPLE_TODO) {
-        if (app->todo_count >= MAX_TODOS) return false;
         Todo *t = &app->todos[app->todo_count++];
-        memset(t, 0, sizeof(*t));
+        memset(t, 0, offsetof(Todo, text));
         t->pinned     = pinned;
         t->is_note    = form->is_note;
         snprintf(t->tag,  sizeof(t->tag),  "%s", final_tag);
@@ -179,9 +206,8 @@ bool actions_insert_form(AppState *app, const TaskForm *form,
     }
 
     if (form->mode == SCHED_ONCE_DATE) {
-        if (app->dated_count >= MAX_DATED) return false;
         DatedTask *t = &app->dated[app->dated_count++];
-        memset(t, 0, sizeof(*t));
+        memset(t, 0, offsetof(DatedTask, text));
         t->id             = planner_next_id(app);
         t->rule_id        = 0;
         t->scheduled_date = form->target_date;
@@ -197,9 +223,8 @@ bool actions_insert_form(AppState *app, const TaskForm *form,
     }
 
     if (form->mode == SCHED_ONCE_MONTH) {
-        if (app->monthly_count >= MAX_MONTHLY) return false;
         MonthlyTask *m = &app->monthly[app->monthly_count++];
-        memset(m, 0, sizeof(*m));
+        memset(m, 0, offsetof(MonthlyTask, text));
         m->id           = planner_next_id(app);
         m->rule_id      = 0;
         m->year         = form->target_date.year;
@@ -217,9 +242,8 @@ bool actions_insert_form(AppState *app, const TaskForm *form,
     }
 
     if (is_recurring_sched_mode(form->mode)) {
-        if (app->rule_count >= MAX_RULES) return false;
         RecurrenceRule *r = &app->rules[app->rule_count++];
-        memset(r, 0, sizeof(*r));
+        memset(r, 0, offsetof(RecurrenceRule, text));
         r->id                = planner_next_id(app);
         r->enabled           = true;
         r->pinned            = pinned;
@@ -282,8 +306,8 @@ void action_create_item(AppState *app) {
     }
 }
 
-static void delete_vis_item_quiet(AppState *app, VisItem vi) {
-    vi = materialize_if_virtual(app, vi);
+static bool delete_vis_item_quiet(AppState *app, VisItem vi) {
+    if (!materialize_if_virtual(app, &vi)) return false;
     switch (vi.kind) {
     case VIS_GENERAL:
         for (int i = vi.index; i < app->todo_count - 1; i++) {
@@ -325,8 +349,9 @@ static void delete_vis_item_quiet(AppState *app, VisItem vi) {
         break;
     }
     default:
-        break;
+        return false;
     }
+    return true;
 }
 
 static int resolve_parent_rule_idx(const AppState *app, VisItem vi) {
@@ -470,10 +495,8 @@ void action_edit_selected(AppState *app) {
         return;
     }
 
-    bool saved_pin = planner_vis_pinned(app, &orig_vi);
     char final_tag[MAX_TAG];
     form_effective_tag(&form, final_tag, sizeof(final_tag));
-    apply_form_tag_color(app, &form, final_tag);
 
     /* If editing a recurring rule (directly or via its instance) and keeping it recurring */
     if (parent_ri >= 0 && is_recurring_sched_mode(form.mode)) {
@@ -520,21 +543,20 @@ void action_edit_selected(AppState *app) {
         m->month = form.target_date.month;
         storage_save_monthly(app);
     } else {
-        /* Mode converted across entity types */
-        if (parent_ri >= 0 && orig_vi.kind == VIS_RULE) {
-            int del_id = app->rules[parent_ri].id;
-            for (int i = parent_ri; i < app->rule_count - 1; i++) {
-                app->rules[i] = app->rules[i + 1];
-            }
-            app->rule_count--;
-            storage_save_rules(app);
-            planner_refresh_rule_instances(app, del_id, date_today());
-        } else {
-            delete_vis_item_quiet(app, orig_vi);
+        bool saved_pin = planner_vis_pinned(app, &orig_vi);
+        if (!form_fits(app, form.mode, &orig_vi)) {
+            planner_set_msg(app, "storage full!");
+            return;
         }
-        actions_insert_form(app, &form, NULL, saved_pin);
+        if (!delete_vis_item_quiet(app, orig_vi)) return;
+        if (!actions_insert_form(app, &form, NULL, saved_pin)) {
+            planner_set_msg(app, "storage full!");
+            planner_rebuild_vis(app);
+            return;
+        }
     }
 
+    apply_form_tag_color(app, &form, final_tag);
     planner_rebuild_vis(app);
     planner_set_msg(app, "updated! nya~");
 }
@@ -576,7 +598,8 @@ void action_toggle_done(AppState *app) {
         return;
     }
 
-    VisItem vi = materialize_if_virtual(app, orig);
+    VisItem vi = orig;
+    if (!materialize_if_virtual(app, &vi)) return;
     bool now_done = false;
 
     switch (vi.kind) {
@@ -620,7 +643,8 @@ void action_toggle_done(AppState *app) {
 
 void action_toggle_pin(AppState *app) {
     if (app->vis_count <= 0) return;
-    VisItem vi = materialize_if_virtual(app, app->vis[app->sel]);
+    VisItem vi = app->vis[app->sel];
+    if (!materialize_if_virtual(app, &vi)) return;
     bool pinned = false;
 
     switch (vi.kind) {
@@ -654,7 +678,7 @@ void action_toggle_pin(AppState *app) {
 
 void action_set_tag(AppState *app) {
     if (app->vis_count <= 0) return;
-    VisItem vi = materialize_if_virtual(app, app->vis[app->sel]);
+    VisItem vi = app->vis[app->sel];
 
     char hint[256] = "enter tag (empty = clear)";
     if (app->utag_n > 0) {
@@ -674,6 +698,7 @@ void action_set_tag(AppState *app) {
         return;
     }
 
+    if (!materialize_if_virtual(app, &vi)) return;
     char clean[MAX_TAG];
     normalize_tag(buf, clean, sizeof(clean));
     const char *final_tag = clean[0] ? clean : "none";
@@ -713,7 +738,7 @@ void action_delete_selected(AppState *app) {
     snprintf(prompt, sizeof(prompt), "Delete \"%s\"?", preview);
     if (!popup_confirm(prompt, "", true)) return;
 
-    delete_vis_item_quiet(app, vi);
+    if (!delete_vis_item_quiet(app, vi)) return;
     planner_rebuild_vis(app);
     planner_set_msg(app, "deleted! poof~");
 }
@@ -811,7 +836,6 @@ void action_search(AppState *app) {
             planner_rebuild_vis(app);
             int best = 0;
             for (int i = 0; i < app->vis_count; i++) {
-                if (planner_vis_is_note(app, &app->vis[i])) break;
                 best = i;
                 if (date_cmp(app->vis[i].date, target) >= 0) break;
             }
@@ -957,8 +981,14 @@ void actions_run_loop(AppState *app) {
             }
         }
 
-        if (layout == LAYOUT_TOOSMALL) {
-            ui_draw_toosmall(rows, cols);
+        if (layout == LAYOUT_TOOSMALL || !win.top) {
+            if (layout == LAYOUT_TOOSMALL) {
+                ui_draw_toosmall(rows, cols);
+            } else {
+                erase();
+                mvaddstr(0, 0, "Out of memory. Resize or quit with q.");
+                refresh();
+            }
             timeout(200);
             int key = getch();
             if (key == 'q' || key == 3) app->running = false;

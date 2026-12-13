@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <term.h>
 #include <termios.h>
 #include <unistd.h>
 #include <wchar.h>
@@ -46,9 +47,9 @@ static const char *BONGO_ASCII[BC_H] = {
 };
 
 static const char **g_bongo = BONGO_ASCII;
+static SCREEN      *g_screen = NULL;
 static UiWindows   *g_ctx_wins = NULL;
 static AppState    *g_ctx_app  = NULL;
-static bool         s_after_celeb = false;
 
 enum {
     VROW_DIV_DAILY_MONTH = -1,
@@ -124,8 +125,22 @@ static void init_color_pairs(void) {
 }
 
 bool ui_init_curses(bool utf8_ok) {
+    /* Reject unknown terminals before ncurses allocates a partial screen.
+     * initscr() also exits the process on failure, bypassing our cleanup. */
+    int status;
+    if (setupterm(NULL, STDOUT_FILENO, &status) != OK) return false;
+    del_curterm(cur_term);
+
+    g_screen = newterm(NULL, stdout, stdin);
+    if (!g_screen) return false;
+    if (!has_colors()) {
+        endwin();
+        delscreen(g_screen);
+        g_screen = NULL;
+        return false;
+    }
+
     g_bongo = utf8_ok ? BONGO_UTF8 : BONGO_ASCII;
-    initscr();
     set_escdelay(25);
     cbreak();
     noecho();
@@ -172,12 +187,6 @@ bool ui_init_curses(bool utf8_ok) {
     define_key("\033[200~",      KEY_BRACKET_PASTE_START);
     define_key("\033[201~",      KEY_BRACKET_PASTE_END);
 #endif
-    if (!has_colors()) {
-        fputs("\033[?2004l\033[>4;0m", stdout);
-        fflush(stdout);
-        endwin();
-        return false;
-    }
     start_color();
     use_default_colors();
     init_color_pairs();
@@ -187,11 +196,14 @@ bool ui_init_curses(bool utf8_ok) {
 }
 
 void ui_shutdown_curses(void) {
+    if (!g_screen) return;
     g_ctx_wins = NULL;
     g_ctx_app  = NULL;
     fputs("\033[?2004l\033[>4;0m", stdout);
     fflush(stdout);
     endwin();
+    delscreen(g_screen);
+    g_screen = NULL;
 }
 
 static int run_clipboard_cmd(const char *const argv[], char *out, size_t out_size) {
@@ -384,15 +396,13 @@ bool ui_alloc_windows(UiWindows *w, int rows, int cols, Layout layout) {
 
     w->top  = newwin(1,  cols, 0,        0);
     w->sbar = newwin(1,  cols, rows - 1, 0);
-    w->cel  = newwin(ch, cols, 1,        0);
-    if (layout == LAYOUT_FULL) {
-        w->left = newwin(ch, lw, 1, 0);
-        w->rite = newwin(ch, rw, 1, lw);
-        return w->top && w->left && w->rite && w->sbar && w->cel;
+    w->left = newwin(ch, layout == LAYOUT_FULL ? lw : cols, 1, 0);
+    if (layout == LAYOUT_FULL) w->rite = newwin(ch, rw, 1, lw);
+    if (!w->top || !w->sbar || !w->left || (layout == LAYOUT_FULL && !w->rite)) {
+        ui_free_windows(w);
+        return false;
     }
-    w->left = newwin(ch, cols, 1, 0);
-    w->rite = NULL;
-    return w->top && w->left && w->sbar && w->cel;
+    return true;
 }
 
 void ui_draw_toosmall(int rows, int cols) {
@@ -400,7 +410,7 @@ void ui_draw_toosmall(int rows, int cols) {
     attron(COLOR_PAIR(C_TOPBAR) | A_BOLD);
     for (int r = 0; r < rows; r++) mvhline(r, 0, ' ', cols);
 
-    static const char *lines[] = {
+    static const char *message[] = {
         "=^..^=",
         "terminal too small~",
         "please resize and bring me some coffee nya!"
@@ -409,10 +419,10 @@ void ui_draw_toosmall(int rows, int cols) {
     int sy = rows / 2 - n / 2;
     if (sy < 0) sy = 0;
     for (int i = 0; i < n && sy + i < rows; i++) {
-        int slen = (int)strlen(lines[i]);
+        int slen = (int)strlen(message[i]);
         int sx = (cols - slen) / 2;
         if (sx < 0) sx = 0;
-        mvprintw(sy + i, sx, "%s", lines[i]);
+        mvprintw(sy + i, sx, "%s", message[i]);
     }
     attroff(COLOR_PAIR(C_TOPBAR) | A_BOLD);
     refresh();
@@ -1187,7 +1197,7 @@ static void ui_draw_celebrate_pane(WINDOW *cel, int ch, int cols, int frame) {
         mvwhline(cel, r, 0, ' ', cols);
     }
 
-    static const char *lines[] = {
+    static const char *message[] = {
         "  =^..^=  =^..^=  =^..^=  ",
         "                           ",
         "   *  DAILY DONE!!  *  ",
@@ -1201,7 +1211,7 @@ static void ui_draw_celebrate_pane(WINDOW *cel, int ch, int cols, int frame) {
     int sx = (cols - 27) / 2;
     if (sx < 0) sx = 0;
     for (int i = 0; i < n && sy + i < ch; i++) {
-        mvwprintw(cel, sy + i, sx, "%s", lines[i]);
+        mvwprintw(cel, sy + i, sx, "%s", message[i]);
     }
     wattroff(cel, cp | A_BOLD);
     wnoutrefresh(cel);
@@ -1238,7 +1248,7 @@ void ui_repaint_background(void) {
         int rows = 0, cols = 0;
         getmaxyx(stdscr, rows, cols);
         Layout layout = ui_detect_layout(rows, cols);
-        if (layout != LAYOUT_TOOSMALL) {
+        if (layout != LAYOUT_TOOSMALL && g_ctx_wins->top) {
             int ch = rows - 2;
             if (ch < 1) ch = 1;
             int lw = (layout == LAYOUT_FULL) ? ui_left_pane_width(cols) : cols;
@@ -1258,17 +1268,21 @@ void ui_render_frame(UiWindows *w, AppState *app, int rows, int cols, Layout lay
     int ch = rows - 2;
     if (ch < 1) ch = 1;
 
+    if (app->celebrate > 0 && !w->cel) {
+        w->cel = newwin(ch, cols, 1, 0);
+        if (!w->cel) app->celebrate = 0;
+    }
     if (app->celebrate > 0) {
         ui_draw_top_bar(w->top, cols, app);
         ui_draw_celebrate_pane(w->cel, ch, cols, app->celebrate);
         ui_draw_status_bar(w->sbar, cols, app);
         doupdate();
-        s_after_celeb = true;
         return;
     }
 
-    if (s_after_celeb) {
-        s_after_celeb = false;
+    if (w->cel) {
+        delwin(w->cel);
+        w->cel = NULL;
         werase(stdscr);
         wnoutrefresh(stdscr);
     }

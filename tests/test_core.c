@@ -4,7 +4,9 @@
 #include "storage.h"
 #include "textbuf.h"
 #include "utf8.h"
+#include "test_paths.h"
 #include <assert.h>
+#include <limits.h>
 #include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -148,17 +150,16 @@ static void test_textbuf_utf8_and_arrows(void) {
     textbuf_init(&tb, sbuf, sizeof(sbuf));
     assert(textbuf_insert_paste(&tb, "ПриветМир", 18, 40, false));
     assert(strcmp(sbuf, "Привет") == 0); /* cleanly truncated at UTF-8 codepoint! */
+    assert(!textbuf_insert_bytes(&tb, "x", INT_MAX, 40));
+    assert(tb.cursor == 12 && tb.len == 12 && strcmp(sbuf, "Привет") == 0);
 
     printf("[OK] textbuf UTF-8 & 2D arrow navigation tests passed\n");
 }
 
 static void test_planner_carryover_and_advance_done(void) {
-    const char *test_dir = "/tmp/opencode/meowdo_unit_test";
-    system("rm -rf /tmp/opencode/meowdo_unit_test && mkdir -p /tmp/opencode/meowdo_unit_test");
-
     AppState *app = calloc(1, sizeof(AppState));
     assert(app != NULL);
-    storage_init_paths(&app->paths, test_dir);
+    init_test_paths(&app->paths);
     app->next_id = 1;
 
     /* Create 4 recurring rules: Daily, Mon+Fri, 31st of month (clamped), Feb 29 yearly */
@@ -314,7 +315,7 @@ static void test_planner_carryover_and_advance_done(void) {
     /* Verify Notes & Rule tombstone refresh */
     AppState *napp = calloc(1, sizeof(AppState));
     assert(napp != NULL);
-    storage_init_paths(&napp->paths, test_dir);
+    napp->paths = app->paths;
     storage_load_state(napp);
     /* Verify default note visibility & expand states */
     assert(napp->show_notes[VIEW_DAILY]     == true);
@@ -408,7 +409,7 @@ static void test_planner_carryover_and_advance_done(void) {
     storage_save_all(app);
     AppState *reloaded = calloc(1, sizeof(AppState));
     assert(reloaded != NULL);
-    storage_init_paths(&reloaded->paths, test_dir);
+    reloaded->paths = app->paths;
     storage_load_all(reloaded);
     assert(reloaded->rule_count == 4);
     assert(reloaded->rules[0].week_parity == WEEK_PARITY_ANY);
@@ -428,7 +429,7 @@ static void test_planner_carryover_and_advance_done(void) {
     fclose(legacy);
     AppState *legacy_app = calloc(1, sizeof(AppState));
     assert(legacy_app != NULL);
-    storage_init_paths(&legacy_app->paths, test_dir);
+    legacy_app->paths = app->paths;
     storage_load_rules(legacy_app);
     assert(legacy_app->rule_count == 1);
     assert(legacy_app->rules[0].week_parity == WEEK_PARITY_ANY);
@@ -436,19 +437,86 @@ static void test_planner_carryover_and_advance_done(void) {
     free(legacy_app);
 
     free(reloaded);
+    remove_test_files(&app->paths);
     free(app);
     printf("[OK] planner sync, carryover & advance completion tests passed\n");
 }
 
-static void test_large_note_roundtrip(void) {
-    const char *test_dir = "/tmp/opencode/meowdo_large_note_test";
-    system("rm -rf /tmp/opencode/meowdo_large_note_test && mkdir -p /tmp/opencode/meowdo_large_note_test");
+static void test_skipped_catch_up_after_restart(void) {
+    AppState *app = calloc(1, sizeof(*app));
+    assert(app);
+    init_test_paths(&app->paths);
+    Date monday = date_make(2026, 11, 23);
+    Date tuesday = date_add_days(monday, 1);
+    app->rules[app->rule_count++] = (RecurrenceRule){
+        .id = 42, .enabled = true, .type = RULE_WEEKDAYS, .weekday_mask = 1,
+        .text = "Monday only"
+    };
+    planner_sync_to_date(app, monday);
+    assert(app->dated_count == 1);
+    app->dated[0].skipped = true;
+    storage_save_all(app);
 
+    storage_load_all(app);
+    assert(app->dated_count == 1 && app->dated[0].skipped);
+    planner_sync_to_date(app, tuesday);
+    int pending = -1;
+    planner_date_counts(app, tuesday, tuesday, &pending, NULL, NULL);
+    assert(pending == 0 && app->dated_count == 0);
+    storage_load_all(app);
+    assert(app->dated_count == 0 && date_eq(app->last_sync_date, tuesday));
+
+    Date next_monday = date_add_days(monday, 7);
+    planner_sync_to_date(app, next_monday);
+    assert(app->dated_count == 1 && !app->dated[0].carried_over);
+    assert(date_eq(app->dated[0].origin_date, next_monday));
+    remove_test_files(&app->paths);
+    free(app);
+    printf("[OK] skipped occurrences survive restart and catch-up\n");
+}
+
+static void test_catch_up_window(void) {
+    AppState *app = calloc(1, sizeof(*app));
+    assert(app);
+    init_test_paths(&app->paths);
+    Date today = date_make(2028, 3, 1);
+    Date start = date_add_days(today, -366);
+    app->last_sync_date = date_add_days(start, -10);
+    app->next_id = 100;
+    app->rules[app->rule_count++] = (RecurrenceRule){
+        .id = 7, .enabled = true, .type = RULE_DAILY, .text = "daily"
+    };
+    app->rules[app->rule_count++] = (RecurrenceRule){
+        .id = 3, .enabled = true, .type = RULE_DAILY, .is_note = true, .text = "note"
+    };
+    /* A completed origin and a skip cross the first bitmap word boundary. */
+    for (int i = 0; i <= 32; i++) {
+        int idx = planner_materialize_dated_rule(app, 0, date_add_days(start, i));
+        assert(idx == i);
+        app->dated[idx].skipped = i == 32;
+        app->dated[idx].done = i != 32;
+    }
+    int future = planner_materialize_dated_rule(app, 0, date_add_days(today, 1));
+    assert(future == 33);
+    planner_sync_to_date(app, today);
+    assert(app->dated_count == 35);
+    assert(date_eq(app->dated[32].scheduled_date, date_add_days(today, 1)));
+    assert(app->dated[33].carried_over && date_eq(app->dated[33].scheduled_date, today));
+    assert(date_eq(app->dated[33].origin_date, date_add_days(start, 33)));
+    assert(app->dated[34].is_note && date_eq(app->dated[34].origin_date, today));
+    planner_sync_to_date(app, today);
+    assert(app->dated_count == 35);
+    remove_test_files(&app->paths);
+    free(app);
+    printf("[OK] bounded catch-up, completed origins and future pending tasks\n");
+}
+
+static void test_large_note_roundtrip(void) {
     assert(MAX_LINE >= 8192); /* 4x the original 2048-byte note limit */
 
     AppState *app = calloc(1, sizeof(AppState));
     assert(app != NULL);
-    storage_init_paths(&app->paths, test_dir);
+    init_test_paths(&app->paths);
 
     Todo *t = &app->todos[app->todo_count++];
     memset(t, 0, sizeof(*t));
@@ -457,20 +525,34 @@ static void test_large_note_roundtrip(void) {
     const int n = MAX_LINE - 1;
     for (int i = 0; i < n; i++) t->text[i] = (char)('a' + (i % 26));
     t->text[n] = '\0';
+    Todo *escaped = &app->todos[app->todo_count++];
+    escaped->is_note = true;
+    memset(escaped->text, '\\', n);
+    escaped->text[n] = '\0';
+    strcpy(app->todos[app->todo_count++].text, "after escaped note");
 
     storage_save_todos(app);
 
     AppState *loaded = calloc(1, sizeof(AppState));
     assert(loaded != NULL);
-    storage_init_paths(&loaded->paths, test_dir);
+    loaded->paths = app->paths;
     storage_load_todos(loaded);
-    assert(loaded->todo_count == 1);
+    assert(loaded->todo_count == 3);
     assert(strlen(loaded->todos[0].text) == (size_t)n);
     assert(strcmp(loaded->todos[0].text, app->todos[0].text) == 0);
+    assert(strcmp(loaded->todos[1].text, escaped->text) == 0);
+    assert(strcmp(loaded->todos[2].text, "after escaped note") == 0);
+
+    /* Reload shorter text over the same previously full slots. */
+    strcpy(t->text, "short");
+    t->is_note = false;
+    storage_save_todos(app);
+    storage_load_todos(loaded);
+    assert(!loaded->todos[0].is_note && strcmp(loaded->todos[0].text, "short") == 0);
 
     free(loaded);
+    remove_test_files(&app->paths);
     free(app);
-    system("rm -rf /tmp/opencode/meowdo_large_note_test");
     printf("[OK] large note storage roundtrip tests passed\n");
 }
 
@@ -525,6 +607,37 @@ static void test_days_rule_preview_horizon(void) {
 
     assert(count_vis_date(app, horizon) == 4);
     assert(find_vis_date(app, date_add_days(today, 91)) < 0);
+
+    int saved = planner_materialize_dated_rule(app, 0, date_add_days(today, 32));
+    int skipped = planner_materialize_dated_rule(app, 0, horizon);
+    assert(saved >= 0 && skipped >= 0);
+    strcpy(app->dated[saved].text, "Stored text");
+    app->dated[skipped].skipped = true;
+    strcpy(app->search, "DAILY");
+    planner_rebuild_vis(app);
+    assert(app->vis_count == 88);
+    assert(find_vis_date(app, date_add_days(today, 32)) < 0);
+    assert(find_vis_date(app, horizon) < 0);
+    int total = app->stat_total;
+    strcpy(app->search, "stored");
+    planner_rebuild_vis(app);
+    assert(app->vis_count == 1 && app->vis[0].kind == VIS_DATED);
+    assert(app->stat_total == total);
+
+    app->rules[app->rule_count++] = (RecurrenceRule){
+        .id = 5, .enabled = true, .type = RULE_MONTHLY, .is_note = true,
+        .text = "Monthly note", .tag = "work"
+    };
+    app->view = VIEW_MONTHLY;
+    strcpy(app->search, "NOTE");
+    planner_rebuild_vis(app);
+    assert(app->vis_count == 0 && app->hidden_note_count == 12);
+    app->show_notes[VIEW_MONTHLY] = true;
+    planner_rebuild_vis(app);
+    assert(app->vis_count == 12 && app->stat_total == 0);
+    strcpy(app->filter_tag, "home");
+    planner_rebuild_vis(app);
+    assert(app->vis_count == 0 && app->utag_counts[0] == 12);
 
     free(app);
     printf("[OK] days rule preview horizon tests passed\n");
@@ -669,12 +782,9 @@ static void test_rule_end_dates_and_badges(void) {
 }
 
 static void test_tag_colors_and_storage(void) {
-    const char *test_dir = "/tmp/opencode/meowdo_tag_color_test";
-    system("rm -rf /tmp/opencode/meowdo_tag_color_test && mkdir -p /tmp/opencode/meowdo_tag_color_test");
-
     AppState *app = calloc(1, sizeof(AppState));
     assert(app != NULL);
-    storage_init_paths(&app->paths, test_dir);
+    init_test_paths(&app->paths);
 
     assert(planner_tag_color_get(app, "work") == 0);
     assert(planner_tag_color_set(app, "work", 5) == true);
@@ -695,7 +805,7 @@ static void test_tag_colors_and_storage(void) {
 
     AppState *loaded = calloc(1, sizeof(AppState));
     assert(loaded != NULL);
-    storage_init_paths(&loaded->paths, test_dir);
+    loaded->paths = app->paths;
     storage_load_all(loaded);
     assert(loaded->rule_count == 1);
     assert(date_eq(loaded->rules[0].end_date, date_make(2026, 12, 31)));
@@ -709,26 +819,23 @@ static void test_tag_colors_and_storage(void) {
     fclose(legacy);
     AppState *legacy_app = calloc(1, sizeof(AppState));
     assert(legacy_app != NULL);
-    storage_init_paths(&legacy_app->paths, test_dir);
+    legacy_app->paths = app->paths;
     storage_load_rules(legacy_app);
     assert(legacy_app->rule_count == 1);
     assert(!date_is_valid(legacy_app->rules[0].end_date));
 
     free(legacy_app);
     free(loaded);
+    remove_test_files(&app->paths);
     free(app);
-    system("rm -rf /tmp/opencode/meowdo_tag_color_test");
     printf("[OK] tag color & end-date storage tests passed\n");
 }
 
 
 static void test_rule_end_refresh(void) {
-    const char *test_dir = "/tmp/opencode/meowdo_rule_refresh_test";
-    system("rm -rf /tmp/opencode/meowdo_rule_refresh_test && mkdir -p /tmp/opencode/meowdo_rule_refresh_test");
-
     AppState *app = calloc(1, sizeof(AppState));
     assert(app != NULL);
-    storage_init_paths(&app->paths, test_dir);
+    init_test_paths(&app->paths);
     app->next_id = 100;
     app->last_sync_date = date_make(2026, 11, 24);
 
@@ -783,8 +890,8 @@ static void test_rule_end_refresh(void) {
     assert(app->monthly[0].id == 93);
     assert(app->monthly[1].id == 95);
 
+    remove_test_files(&app->paths);
     free(app);
-    system("rm -rf /tmp/opencode/meowdo_rule_refresh_test");
     printf("[OK] rule end-date refresh tests passed\n");
 }
 
@@ -793,6 +900,8 @@ int main(void) {
     test_dates();
     test_textbuf_utf8_and_arrows();
     test_planner_carryover_and_advance_done();
+    test_skipped_catch_up_after_restart();
+    test_catch_up_window();
     test_large_note_roundtrip();
     test_note_grouping();
     test_days_rule_preview_horizon();

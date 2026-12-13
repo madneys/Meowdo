@@ -151,7 +151,7 @@ void storage_load_todos(AppState *app) {
         if (n < 4) continue;
 
         Todo *t = &app->todos[app->todo_count];
-        memset(t, 0, sizeof(*t));
+        memset(t, 0, offsetof(Todo, text));
         t->pinned     = (fields[0][0] == 'P');
         t->done       = (fields[1][0] == 'x');
         snprintf(t->tag, sizeof(t->tag), "%s", fields[2][0] ? fields[2] : "none");
@@ -206,7 +206,7 @@ void storage_load_dated(AppState *app) {
         if (!date_from_iso(fields[3], &orig)) orig = sched;
 
         DatedTask *t = &app->dated[app->dated_count];
-        memset(t, 0, sizeof(*t));
+        memset(t, 0, offsetof(DatedTask, text));
         t->id             = atoi(fields[0]);
         t->rule_id        = atoi(fields[1]);
         t->scheduled_date = sched;
@@ -278,7 +278,7 @@ void storage_load_monthly(AppState *app) {
         if (oyr < 1970 || oyr > 9999 || omo < 1 || omo > 12) { oyr = yr; omo = mo; }
 
         MonthlyTask *t = &app->monthly[app->monthly_count];
-        memset(t, 0, sizeof(*t));
+        memset(t, 0, offsetof(MonthlyTask, text));
         t->id           = atoi(fields[0]);
         t->rule_id      = atoi(fields[1]);
         t->year         = yr;
@@ -347,7 +347,7 @@ void storage_load_rules(AppState *app) {
         if (n < 11) continue;
 
         RecurrenceRule *r = &app->rules[app->rule_count];
-        memset(r, 0, sizeof(*r));
+        memset(r, 0, offsetof(RecurrenceRule, text));
         r->id                = atoi(fields[0]);
         r->enabled           = (fields[1][0] != '0');
         r->pinned            = (fields[2][0] == 'P');

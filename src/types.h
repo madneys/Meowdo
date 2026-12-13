@@ -128,15 +128,18 @@ typedef struct {
     Date          end_date;          /* recurring rules; invalid = no end */
 } TaskForm;
 
+/* Keep text last in each record. Initializing only the header and the actual
+ * string lets unused pages of the calloc'd text buffers stay untouched. */
+
 /* ------ classic undated todo / note ------ */
 typedef struct {
     bool   done;
     bool   pinned;
     bool   is_note;
     char   tag[MAX_TAG];
-    char   text[MAX_LINE];
     time_t created_at;
     time_t done_at;
+    char   text[MAX_LINE];
 } Todo;
 
 /* ------ dated task / note (specific calendar day) ------ */
@@ -151,9 +154,9 @@ typedef struct {
     bool   carried_over;    /* true if unfinished task on past day & moved forward */
     bool   skipped;         /* tombstone if user deleted a single generated instance */
     char   tag[MAX_TAG];
-    char   text[MAX_LINE];
     time_t created_at;
     time_t done_at;
+    char   text[MAX_LINE];
 } DatedTask;
 
 /* ------ monthly task / note (bound to year + month) ------ */
@@ -170,9 +173,9 @@ typedef struct {
     bool   carried_over;
     bool   skipped;
     char   tag[MAX_TAG];
-    char   text[MAX_LINE];
     time_t created_at;
     time_t done_at;
+    char   text[MAX_LINE];
 } MonthlyTask;
 
 /* ------ recurring planner rule ------ */
@@ -189,8 +192,8 @@ typedef struct {
     bool         clamp_short_month; /* e.g. 31st -> 28/29 Feb or 30 Apr */
     Date         end_date;          /* invalid = no end; inclusive last active day */
     char         tag[MAX_TAG];
-    char         text[MAX_LINE];
     time_t       created_at;
+    char         text[MAX_LINE];
 } RecurrenceRule;
 
 /* ------ unified visible row descriptor ------ */
